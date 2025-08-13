@@ -3,16 +3,18 @@ package langfuse
 import (
 	"context"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/henomis/langfuse-go/internal/pkg/api"
-	"github.com/henomis/langfuse-go/internal/pkg/observer"
-	"github.com/henomis/langfuse-go/model"
+	"github.com/rongbiwei/langfuse-go/internal/pkg/api"
+	"github.com/rongbiwei/langfuse-go/internal/pkg/observer"
+	"github.com/rongbiwei/langfuse-go/model"
 )
 
 const (
 	defaultFlushInterval = 500 * time.Millisecond
+	retryInterval        = 3
 )
 
 type Langfuse struct {
@@ -23,21 +25,26 @@ type Langfuse struct {
 
 func New(ctx context.Context) *Langfuse {
 	client := api.New()
-
 	l := &Langfuse{
 		flushInterval: defaultFlushInterval,
 		client:        client,
 		observer: observer.NewObserver(
 			ctx,
-			func(ctx context.Context, events []model.IngestionEvent) {
-				err := ingest(ctx, client, events)
-				if err != nil {
-					fmt.Println(err)
+			func(ctx context.Context, events []model.IngestionEvent) []model.IngestionEvent {
+				failEvents := make([]model.IngestionEvent, 0)
+				for _, e := range events {
+					if err := ingest(ctx, client, []model.IngestionEvent{e}); err != nil {
+						log.Println("ingest error:" + err.Error())
+						if e.FailCount < 3 {
+							e.FailCount++
+							failEvents = append(failEvents, e)
+						}
+					}
 				}
+				return failEvents
 			},
 		),
 	}
-
 	return l
 }
 
@@ -62,6 +69,19 @@ func (l *Langfuse) Trace(t *model.Trace) (*model.Trace, error) {
 			ID:        buildID(nil),
 			Type:      model.IngestionEventTypeTraceCreate,
 			Timestamp: time.Now().UTC(),
+			Body:      t,
+		},
+	)
+	return t, nil
+}
+
+func (l *Langfuse) TraceWithTime(t *model.Trace, timestamp time.Time) (*model.Trace, error) {
+	t.ID = buildID(&t.ID)
+	l.observer.Dispatch(
+		model.IngestionEvent{
+			ID:        buildID(nil),
+			Type:      model.IngestionEventTypeTraceCreate,
+			Timestamp: timestamp.UTC(),
 			Body:      t,
 		},
 	)
@@ -95,6 +115,33 @@ func (l *Langfuse) Generation(g *model.Generation, parentID *string) (*model.Gen
 	return g, nil
 }
 
+func (l *Langfuse) GenerationWithTime(g *model.Generation, parentID *string, timestamp time.Time) (*model.Generation, error) {
+	if g.TraceID == "" {
+		traceID, err := l.createTrace(g.Name)
+		if err != nil {
+			return nil, err
+		}
+
+		g.TraceID = traceID
+	}
+
+	g.ID = buildID(&g.ID)
+
+	if parentID != nil {
+		g.ParentObservationID = *parentID
+	}
+
+	l.observer.Dispatch(
+		model.IngestionEvent{
+			ID:        buildID(nil),
+			Type:      model.IngestionEventTypeGenerationCreate,
+			Timestamp: timestamp.UTC(),
+			Body:      g,
+		},
+	)
+	return g, nil
+}
+
 func (l *Langfuse) GenerationEnd(g *model.Generation) (*model.Generation, error) {
 	if g.ID == "" {
 		return nil, fmt.Errorf("generation ID is required")
@@ -113,6 +160,26 @@ func (l *Langfuse) GenerationEnd(g *model.Generation) (*model.Generation, error)
 		},
 	)
 
+	return g, nil
+}
+
+func (l *Langfuse) GenerationEndWithTime(g *model.Generation, timestamp time.Time) (*model.Generation, error) {
+	if g.ID == "" {
+		return nil, fmt.Errorf("generation ID is required")
+	}
+
+	if g.TraceID == "" {
+		return nil, fmt.Errorf("trace ID is required")
+	}
+
+	l.observer.Dispatch(
+		model.IngestionEvent{
+			ID:        buildID(nil),
+			Type:      model.IngestionEventTypeGenerationUpdate,
+			Timestamp: timestamp.UTC(),
+			Body:      g,
+		},
+	)
 	return g, nil
 }
 
